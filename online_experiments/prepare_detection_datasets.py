@@ -33,10 +33,15 @@ from pathlib import Path, PurePosixPath
 
 VERSION = "voc0712-fixed-splits-v1"
 ASSET_URL = "https://github.com/ultralytics/assets/releases/download/v0.0.0"
+VOC2012_ZIP = "VOCtrainval_11-May-2012.zip"
+VOC2012_TAR = "VOCtrainval_11-May-2012.tar"
+VOC2012_TAR_BYTES = 1999639040
+VOC2012_TAR_SHA1 = "4e443f8a2eca6b1dac8a6c57641b67dd40621a49"
+VOC2012_TRAINVAL_SHA256 = "d8db5bcfb2ea35dc072f2e74a0f234345065ae340e422d7d0ad0216ac13fbee3"
 ARCHIVES = (
     "VOCtrainval_06-Nov-2007.zip",
     "VOCtest_06-Nov-2007.zip",
-    "VOCtrainval_11-May-2012.zip",
+    VOC2012_ZIP,
 )
 NAMES = (
     "aeroplane",
@@ -183,6 +188,37 @@ def download(root, filename, *, offline=False):
     )
     validate_zip(partial)
     partial.replace(destination)
+    return destination
+
+
+def download_voc2012_tar(root, url, *, offline):
+    if not url.startswith("https://"):
+        raise ValueError("VOC 2012 mirror must use HTTPS")
+    destination = root / "archives" / VOC2012_TAR
+    partial = destination.with_suffix(".tar.partial")
+    if destination.is_symlink() or partial.is_symlink():
+        raise ValueError(f"Refuse symlink archive: {destination}")
+    if not destination.exists() and not offline and (
+        not partial.is_file() or partial.stat().st_size < VOC2012_TAR_BYTES
+    ):
+        print(f"DOWNLOAD {VOC2012_TAR}; partial downloads are resumed from {url}", flush=True)
+        subprocess.run(
+            ["curl", "--fail", "--location", "--http1.1", "--noproxy", "*",
+             "--continue-at", "-", "--retry", "8", "--retry-all-errors", "--connect-timeout", "15",
+             "--speed-limit", "1024", "--speed-time", "60", "--output", str(partial), "--", url],
+            check=True,
+        )
+    candidate = destination if destination.exists() else partial
+    if candidate.stat().st_size != VOC2012_TAR_BYTES:
+        raise ValueError(f"VOC 2012 TAR size differs from the official archive: {candidate}")
+    digest = hashlib.sha1()
+    with candidate.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024**2), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != VOC2012_TAR_SHA1:
+        raise ValueError(f"VOC 2012 TAR digest differs; preserved for inspection: {candidate}")
+    if candidate != destination:
+        candidate.replace(destination)
     return destination
 
 
@@ -333,7 +369,8 @@ def expose_image(source, destination, digest):
         atomic_write(destination, source.read_bytes())
 
 
-def build_metadata(root, archives):
+def build_metadata(root, archives, archive_urls=None):
+    archive_urls = archive_urls or {}
     raw = root / "raw"
     years = {year: year_directory(raw, year) for year in ("2007", "2012")}
     splits, source_splits = {}, {}
@@ -417,7 +454,7 @@ def build_metadata(root, archives):
         "archives": [
             {
                 "filename": path.name,
-                "url": f"{ASSET_URL}/{path.name}",
+                "url": archive_urls.get(path.name, f"{ASSET_URL}/{path.name}"),
                 "bytes": path.stat().st_size,
                 "sha256": sha256(path),
             }
@@ -599,15 +636,27 @@ def seal_dataset(root, dataset, names, entries, archives, *, adjustments=None, s
 
 
 def prepare_voc(root, offline):
-    paths = []
+    paths, archive_urls = [], {}
+    mirror = os.environ.get("CVPR_VOC2012_MIRROR", "").strip()
     for filename in ARCHIVES:
+        if filename == VOC2012_ZIP and mirror and not (root / "archives" / filename).is_file():
+            state(root, f"DOWNLOADING {VOC2012_TAR}")
+            archive = download_voc2012_tar(root, mirror, offline=offline)
+            paths.append(archive)
+            archive_urls[archive.name] = mirror
+            state(root, f"EXTRACTING {VOC2012_TAR}")
+            extract_tar_checked(archive, root / "raw", mode="r|", dataset="voc0712")
+            trainval = year_directory(root / "raw", 2012) / "ImageSets/Main/trainval.txt"
+            if sha256(trainval) != VOC2012_TRAINVAL_SHA256:
+                raise ValueError("VOC 2012 training split differs from the archived protocol")
+            continue
         state(root, f"DOWNLOADING {filename}")
         archive = download(root, filename, offline=offline)
         paths.append(archive)
         state(root, f"EXTRACTING {filename}")
         extract_checked(archive, root / "raw")
     state(root, "INDEXING voc0712")
-    build_metadata(root, paths)
+    build_metadata(root, paths, archive_urls)
     original = json.loads((root / "voc-source-manifest.json").read_text())
     entries = original["splits"]
     for records in entries.values():
@@ -663,12 +712,12 @@ def download_sku(root, offline):
     return destination
 
 
-def extract_tar_checked(archive_path, destination):
+def extract_tar_checked(archive_path, destination, *, mode="r|gz", dataset="sku110k"):
     destination.mkdir(parents=True, exist_ok=True)
     if destination.is_symlink():
         raise ValueError("Refuse symlink extraction root")
     total, count, seen = 0, 0, set()
-    with tarfile.open(archive_path, "r|gz") as archive:
+    with tarfile.open(archive_path, mode) as archive:
         for member in archive:
             name = member.name.rstrip("/")
             target = safe_member(destination, name)
@@ -680,7 +729,7 @@ def extract_tar_checked(archive_path, destination):
                 continue
             total += member.size
             if total > 40 * 2**30:
-                raise ValueError("SKU expanded archive exceeds 40GiB safety bound")
+                raise ValueError(f"{dataset} expanded archive exceeds the 40GiB safety bound")
             target.parent.mkdir(parents=True, exist_ok=True)
             stream = archive.extractfile(member)
             if stream is None:
@@ -706,7 +755,7 @@ def extract_tar_checked(archive_path, destination):
                     temporary.unlink(missing_ok=True)
             count += 1
             if count % 1000 == 0:
-                print(f"EXTRACT sku110k {count} files", flush=True)
+                print(f"EXTRACT {dataset} {count} files", flush=True)
     return {"files": count, "uncompressed_bytes": total}
 
 
